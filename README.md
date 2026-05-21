@@ -44,9 +44,9 @@ Failures return:
 
 Timeouts return `status: "TIMEOUT"`.
 
-## v0.2.0 MinerU upgrade
+## v0.2.1 MinerU upgrade
 
-`v0.2.0` pins `mineru[pipeline]==3.1.15` and invokes the official `mineru` CLI with the local `pipeline` backend instead of importing MinerU internals from the 2.x implementation. Pipeline models are downloaded during image build with:
+`v0.2.1` pins `mineru[pipeline]==3.1.15` and uses a CUDA 12.4 base image with Torch 2.6.0 for compatibility with RunPod hosts whose drivers do not satisfy CUDA 12.8 containers. It invokes the official `mineru` CLI with the local `pipeline` backend instead of importing MinerU internals from the 2.x implementation. Pipeline models are downloaded during image build with:
 
 ```bash
 mineru-models-download -s huggingface -m pipeline
@@ -55,7 +55,7 @@ mineru-models-download -s huggingface -m pipeline
 The production image tag is:
 
 ```bash
-docker.io/anunes2001/mineru-api:v0.2.0
+docker.io/anunes2001/mineru-api:v0.2.1
 ```
 
 Rollback image:
@@ -64,25 +64,27 @@ Rollback image:
 docker.io/anunes2001/mineru-api:v0.1.0
 ```
 
+Do not deploy `docker.io/anunes2001/mineru-api:v0.2.0` on RunPod hosts whose NVIDIA driver does not satisfy CUDA 12.8; use `v0.2.1` instead.
+
 ## Local validation
 
 Build:
 
 ```bash
-docker build --platform linux/amd64 -t docker.io/anunes2001/mineru-api:v0.2.0 .
+docker build --platform linux/amd64 -t docker.io/anunes2001/mineru-api:v0.2.1 .
 ```
 
 Run a handler smoke test from inside the image:
 
 ```bash
-docker run --rm -i --entrypoint python3 docker.io/anunes2001/mineru-api:v0.2.0 - <<'PY'
+docker run --rm -i --entrypoint python3 docker.io/anunes2001/mineru-api:v0.2.1 - <<'PY'
 import asyncio, base64, io, json, time
 from reportlab.pdfgen import canvas
 from app.serverless import handler
 
 buf = io.BytesIO()
 c = canvas.Canvas(buf)
-c.drawString(72, 720, 'Firecrawl MinerU v0.2.0 local validation')
+c.drawString(72, 720, 'Firecrawl MinerU v0.2.1 local validation')
 c.drawString(72, 700, 'This is a small one page PDF for markdown extraction.')
 c.save()
 
@@ -105,7 +107,7 @@ PY
 
 ## RunPod update
 
-Update the existing Serverless Endpoint image from `docker.io/anunes2001/mineru-api:v0.1.0` to `docker.io/anunes2001/mineru-api:v0.2.0`. Keep the same endpoint ID and environment variables so Firecrawl does not need changes.
+Update the existing Serverless Endpoint image from `docker.io/anunes2001/mineru-api:v0.1.0` to `docker.io/anunes2001/mineru-api:v0.2.1`. Keep the same endpoint ID and environment variables so Firecrawl does not need changes.
 
 If the new image fails validation, roll back the endpoint image to `docker.io/anunes2001/mineru-api:v0.1.0`.
 

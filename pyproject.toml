@@ -1,6 +1,6 @@
 [project]
 name = "mineru-api"
-version = "0.2.0"
+version = "0.2.1"
 description = ""
 authors = [
     {name = "Thomas Kosmas",email = "thomas510111@gmail.com"}
@@ -9,6 +9,8 @@ readme = "README.md"
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "mineru[pipeline] (==3.1.15)",
+    "torch (==2.6.0)",
+    "torchvision (==0.21.0)",
     "runpod (>=1.7.12,<2.0.0)"
 ]
 
