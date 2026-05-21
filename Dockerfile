@@ -1,51 +1,41 @@
-ARG POETRY_VERSION=1.6.1
+ARG POETRY_VERSION=2.1.4
 
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
-# Allow statements and log messages to immediately appear in the logs
-ENV PYTHONUNBUFFERED True
 
-ENV DEBIAN_FRONTEND noninteractive
-RUN apt-get update && apt-get install -y tzdata
-# ENV TZ Asia/Tokyo
+ARG POETRY_VERSION
+
+ENV PYTHONUNBUFFERED=True \
+    DEBIAN_FRONTEND=noninteractive \
+    MINERU_MODEL_SOURCE=local \
+    APP_HOME=/app
 
 RUN apt-get update && \
-    apt-get install --yes --no-install-recommends patch curl g++ libopencv-dev python3 python3-pip python3-dev && \
+    apt-get install --yes --no-install-recommends \
+      curl \
+      g++ \
+      libgl1 \
+      libglib2.0-0 \
+      libgomp1 \
+      libopencv-dev \
+      python3 \
+      python3-dev \
+      python3-pip \
+      tzdata && \
     rm -rf /var/lib/apt/lists/*
-
 
 RUN curl -sSL https://install.python-poetry.org | POETRY_VERSION=${POETRY_VERSION} python3 -
 
-ENV APP_HOME /app
 WORKDIR $APP_HOME
 
 COPY pyproject.toml poetry.lock ./
 
-ENV PATH="/root/.local/bin:$PATH"
+ENV PATH="/root/.local/bin:$APP_HOME/.venv/bin:$PATH"
 RUN poetry config virtualenvs.in-project true && \
-    poetry lock --no-interaction && \
     poetry install --no-interaction --no-root && \
-    rm -rf /root/.cache/pypoetry && \
-    rm -rf /root/.cache/pip
+    rm -rf /root/.cache/pypoetry /root/.cache/pip
 
-# Patch mineru to support batch?
-#COPY patch/mineru_batch.patch /tmp/mineru_batch.patch
-#RUN patch .venv/lib/python3.*/site-packages/mineru/backend/pipeline/pipeline_analyze.py < /tmp/mineru_batch.patch
-# Add the virtual environment's bin directory to PATH
-ENV PATH="$APP_HOME/.venv/bin:$PATH"
-
-#use paddlegpu
-# RUN pip install paddlepaddle-gpu==3.0.0b1 -i https://www.paddlepaddle.org.cn/packages/stable/cu118/
-
-#for runpod serverless
-# RUN pip install runpod
-
+RUN mineru-models-download -s huggingface -m pipeline
 
 COPY . ./
 
-RUN /bin/bash -c "mineru-models-download -s huggingface -m pipeline"
-
-# Set the entry point to activate the virtual environment and run the command line tool
-ENTRYPOINT ["/bin/bash", "-c", "export MINERU_MODEL_SOURCE=local && python3 -m app.serverless"]
-# CMD ["python3", "-m", "app.serverless"]
-
-# CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "3000"]
+ENTRYPOINT ["python3", "-m", "app.serverless"]

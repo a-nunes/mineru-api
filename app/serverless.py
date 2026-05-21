@@ -1,105 +1,172 @@
+import asyncio
 import base64
 import os
-import time
-import asyncio
+import shutil
 import tempfile
-import copy
-import io
+import time
+from pathlib import Path
 
 import runpod
 
-# New mineru imports
-from mineru.data.data_reader_writer import FileBasedDataWriter
-from mineru.utils.enum_class import MakeMode
-from mineru.backend.pipeline.pipeline_analyze import doc_analyze as pipeline_doc_analyze
-from mineru.backend.pipeline.pipeline_middle_json_mkcontent import union_make as pipeline_union_make
-from mineru.backend.pipeline.model_json_to_middle_json import result_to_middle_json as pipeline_result_to_middle_json
-from mineru.backend.pipeline.pipeline_analyze import ModelSingleton
-
-from pypdf import PdfReader, PdfWriter
 
 class TimeoutError(Exception):
     pass
 
-def _trim_pdf_to_max_pages(pdf_bytes: bytes, max_pages: int) -> bytes:
-    """Return a new PDF bytes object with at most the first max_pages pages."""
-    if max_pages is None or max_pages <= 0:
-        return pdf_bytes
 
-    input_buffer = io.BytesIO(pdf_bytes)
-    reader = PdfReader(input_buffer)
+VALID_PARSE_METHODS = {"auto", "txt", "ocr"}
+VALID_LANGS = {
+    "ch",
+    "ch_server",
+    "ch_lite",
+    "en",
+    "korean",
+    "japan",
+    "chinese_cht",
+    "ta",
+    "te",
+    "ka",
+    "th",
+    "el",
+    "latin",
+    "arabic",
+    "east_slavic",
+    "cyrillic",
+    "devanagari",
+}
 
-    writer = PdfWriter()
-    pages_to_write = min(max_pages, len(reader.pages))
-    for page_index in range(pages_to_write):
-        writer.add_page(reader.pages[page_index])
 
-    output_buffer = io.BytesIO()
-    writer.write(output_buffer)
-    return output_buffer.getvalue()
+def _coerce_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    raise ValueError("expected a boolean value")
 
-def convert_to_markdown(pdf_bytes, lang="en", parse_method="auto", formula_enable=True, table_enable=True, max_pages=None):
-    """Convert PDF bytes to markdown - returns only the markdown string"""
-    
-    try:
-        # Optionally limit to first N pages
-        if max_pages is not None:
-            try:
-                max_pages_int = int(max_pages)
-            except Exception:
-                raise Exception("Invalid max_pages value; must be an integer")
-            pdf_bytes = _trim_pdf_to_max_pages(pdf_bytes, max_pages_int)
 
-        # Analyze the PDF
-        infer_results, all_image_lists, all_pdf_docs, lang_list_result, ocr_enabled_list = pipeline_doc_analyze(
-            [pdf_bytes], 
-            [lang], 
-            parse_method=parse_method, 
-            formula_enable=formula_enable,
-            table_enable=table_enable
+def _safe_pdf_name(filename):
+    name = Path(filename or "document.pdf").name
+    if not name.lower().endswith(".pdf"):
+        raise ValueError("Only PDF files supported")
+    return name or "document.pdf"
+
+
+def _find_markdown(output_dir, stem):
+    candidates = list(output_dir.rglob("*.md"))
+    if not candidates:
+        raise RuntimeError("MinerU produced no markdown output")
+
+    def score(path):
+        return (
+            path.stem == stem,
+            "auto" in path.parts or "ocr" in path.parts or "txt" in path.parts,
+            path.stat().st_size,
         )
-        
-        # Process results
-        model_list = infer_results[0]
-        images_list = all_image_lists[0]
-        pdf_doc = all_pdf_docs[0]
-        _lang = lang_list_result[0]
-        _ocr_enable = ocr_enabled_list[0]
-        
-        # Create temporary image directory for any image processing
-        with tempfile.TemporaryDirectory() as temp_dir:
-            image_writer = FileBasedDataWriter(temp_dir)
-            
-            # Convert to middle JSON format
-            middle_json = pipeline_result_to_middle_json(
-                model_list, images_list, pdf_doc, image_writer, 
-                _lang, _ocr_enable, formula_enable
-            )
-            
-            # Generate and return markdown
-            pdf_info = middle_json["pdf_info"]
-            return pipeline_union_make(pdf_info, MakeMode.MM_MD, "images")
-            
-    except Exception as e:
-        raise Exception(f"Error converting PDF to markdown: {str(e)}")
 
-async def async_convert_to_markdown(pdf_bytes, timeout_seconds=None, **kwargs):
-    """Async wrapper with timeout support"""
-    loop = asyncio.get_running_loop()
-    
-    if timeout_seconds and timeout_seconds > 0:
-        try:
-            return await asyncio.wait_for(
-                loop.run_in_executor(None, lambda: convert_to_markdown(pdf_bytes, **kwargs)),
-                timeout=timeout_seconds
+    return max(candidates, key=score).read_text(encoding="utf-8")
+
+
+async def _run_mineru_cli(args, timeout_seconds):
+    env = os.environ.copy()
+    env.setdefault("MINERU_MODEL_SOURCE", "local")
+
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+
+    try:
+        if timeout_seconds and timeout_seconds > 0:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(), timeout=timeout_seconds
             )
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"PDF processing timed out after {timeout_seconds} seconds")
-    else:
-        return await loop.run_in_executor(None, lambda: convert_to_markdown(pdf_bytes, **kwargs))
+        else:
+            stdout, stderr = await process.communicate()
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.communicate()
+        raise TimeoutError(f"PDF processing timed out after {timeout_seconds:.1f} seconds")
+
+    if process.returncode != 0:
+        stderr_text = stderr.decode("utf-8", errors="replace").strip()
+        stdout_text = stdout.decode("utf-8", errors="replace").strip()
+        detail = stderr_text or stdout_text or f"exit code {process.returncode}"
+        raise RuntimeError(f"MinerU CLI failed: {detail[-4000:]}")
+
+
+def _build_mineru_args(input_path, output_dir, lang, parse_method, formula_enable, table_enable, max_pages):
+    mineru_bin = shutil.which("mineru")
+    if not mineru_bin:
+        raise RuntimeError("mineru CLI was not found in PATH")
+
+    args = [
+        mineru_bin,
+        "-p",
+        str(input_path),
+        "-o",
+        str(output_dir),
+        "--backend",
+        "pipeline",
+        "--method",
+        parse_method,
+        "--lang",
+        lang,
+        "--formula",
+        str(formula_enable).lower(),
+        "--table",
+        str(table_enable).lower(),
+        "--start",
+        "0",
+    ]
+
+    if max_pages is not None:
+        args.extend(["--end", str(max_pages - 1)])
+
+    return args
+
+
+async def async_convert_to_markdown(
+    pdf_bytes,
+    timeout_seconds=None,
+    filename="document.pdf",
+    lang="en",
+    parse_method="auto",
+    formula_enable=True,
+    table_enable=True,
+    max_pages=None,
+):
+    if parse_method not in VALID_PARSE_METHODS:
+        raise ValueError("parse_method must be one of: auto, txt, ocr")
+    if lang not in VALID_LANGS:
+        raise ValueError(f"Unsupported lang: {lang}")
+
+    safe_name = _safe_pdf_name(filename)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_path = Path(temp_dir)
+        input_path = temp_path / safe_name
+        output_dir = temp_path / "output"
+        input_path.write_bytes(pdf_bytes)
+
+        args = _build_mineru_args(
+            input_path,
+            output_dir,
+            lang,
+            parse_method,
+            formula_enable,
+            table_enable,
+            max_pages,
+        )
+        await _run_mineru_cli(args, timeout_seconds)
+        return _find_markdown(output_dir, input_path.stem)
+
 
 async def handler(event):
-    """Main serverless handler - returns only markdown"""
     try:
         input_data = event.get("input", {})
         base64_content = input_data.get("file_content")
@@ -107,33 +174,34 @@ async def handler(event):
         timeout = input_data.get("timeout")
         created_at = input_data.get("created_at")
         max_pages = input_data.get("max_pages")
-        
-        # Processing options
         lang = input_data.get("lang", "en")
         parse_method = input_data.get("parse_method", "auto")
-        formula_enable = input_data.get("formula_enable", True)
-        table_enable = input_data.get("table_enable", True)
 
-        # Calculate remaining timeout
+        try:
+            formula_enable = _coerce_bool(input_data.get("formula_enable", True))
+            table_enable = _coerce_bool(input_data.get("table_enable", True))
+        except ValueError as exc:
+            return {"error": str(exc), "status": "ERROR"}
+
         timeout_seconds = None
         if timeout:
             timeout_seconds = int(timeout) / 1000
             if created_at:
-                elapsed = time.time() - (created_at / 1000)
+                elapsed = time.time() - (int(created_at) / 1000)
                 if elapsed >= timeout_seconds:
                     return {"error": "Request timed out before processing", "status": "TIMEOUT"}
                 timeout_seconds = max(0, timeout_seconds - elapsed)
                 if timeout_seconds < 1:
                     return {"error": "Insufficient time remaining", "status": "TIMEOUT"}
 
-        # Validate input
         if not base64_content or not filename:
             return {"error": "Missing file_content or filename", "status": "ERROR"}
 
-        if not filename.lower().endswith('.pdf'):
-            return {"error": "Only PDF files supported", "status": "ERROR"}
+        try:
+            _safe_pdf_name(filename)
+        except ValueError as exc:
+            return {"error": str(exc), "status": "ERROR"}
 
-        # Validate max_pages if provided
         if max_pages is not None:
             try:
                 max_pages = int(max_pages)
@@ -142,50 +210,28 @@ async def handler(event):
             except Exception:
                 return {"error": "Invalid max_pages; must be an integer", "status": "ERROR"}
 
-        # Process PDF
         pdf_bytes = base64.b64decode(base64_content)
-        
+
         md_content = await async_convert_to_markdown(
             pdf_bytes=pdf_bytes,
             timeout_seconds=timeout_seconds,
+            filename=filename,
             lang=lang,
             parse_method=parse_method,
             formula_enable=formula_enable,
             table_enable=table_enable,
-            max_pages=max_pages
+            max_pages=max_pages,
         )
 
         return {"markdown": md_content, "status": "SUCCESS"}
-        
-    except TimeoutError as e:
-        return {"error": str(e), "status": "TIMEOUT"}
-    except Exception as e:
-        return {"error": str(e), "status": "ERROR"}
+
+    except TimeoutError as exc:
+        return {"error": str(exc), "status": "TIMEOUT"}
+    except Exception as exc:
+        return {"error": str(exc), "status": "ERROR"}
+
 
 if __name__ == "__main__":
-    if os.environ.get("DEBUG_SERVER", "false").lower() == "true":
-        import uvicorn
-        from fastapi import FastAPI, Request
-        
-        app = FastAPI()
-        
-        @app.post("/run")
-        async def debug_endpoint(request: Request):
-            input_data = await request.json()
-            # Simulate RunPod event structure
-            event = {"input": input_data}
-            return await handler(event)
-            
-        print("Starting Debug Server on port 8000...")
-        uvicorn.run(app, host="0.0.0.0", port=8000)
-    else:
-        print("Starting RunPod serverless handler...")
-        print("Warming up pipeline models...")
-        ModelSingleton().get_model(
-            lang="en", 
-            formula_enable=True,
-            table_enable=True
-        )
-        print("Pipeline models warmed up")
-
-        runpod.serverless.start({"handler": handler}) 
+    print("Starting RunPod serverless handler...")
+    print("MinerU models are expected to be available from the local image cache.")
+    runpod.serverless.start({"handler": handler})
